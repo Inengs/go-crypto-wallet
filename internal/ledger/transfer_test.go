@@ -243,8 +243,130 @@ func TestMigrateConcurrentCallsOnFreshSchema(t *testing.T) {
 	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if applied != 2 {
-		t.Fatalf("expected 2 applied migrations, got %d", applied)
+	if applied != 3 {
+		t.Fatalf("expected 3 applied migrations, got %d", applied)
+	}
+}
+
+func TestMigration003BackfillsPopulated002(t *testing.T) {
+	pool := newTestPool(t, false)
+	ctx := context.Background()
+	for _, name := range []string{
+		"../db/migrations/000001_create_ledger_tables.up.sql",
+		"../db/migrations/000002_prevent_self_transfers.up.sql",
+	} {
+		contents, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if _, err := pool.Exec(ctx, string(contents)); err != nil {
+			t.Fatalf("apply %s: %v", name, err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `
+		CREATE TABLE schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+		INSERT INTO schema_migrations (version) VALUES ('000001_create_ledger_tables.up.sql'), ('000002_prevent_self_transfers.up.sql');
+		INSERT INTO accounts (user_id, balance) VALUES ('legacy-a', 8), ('legacy-b', 1);
+		INSERT INTO ledger_entries (idempotency_key, source_account_id, destination_account_id, amount)
+		SELECT 'legacy-key', a.id, b.id, 2 FROM accounts a CROSS JOIN accounts b
+		WHERE a.user_id = 'legacy-a' AND b.user_id = 'legacy-b';`); err != nil {
+		t.Fatalf("seed populated 000002 schema: %v", err)
+	}
+	if err := db.Migrate(ctx, pool); err != nil {
+		t.Fatalf("upgrade populated 000002 schema: %v", err)
+	}
+	var accountKind, entryType string
+	if err := pool.QueryRow(ctx, `SELECT kind FROM accounts WHERE user_id = 'legacy-a'`).Scan(&accountKind); err != nil {
+		t.Fatalf("read account kind: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT entry_type FROM ledger_entries WHERE idempotency_key = 'legacy-key'`).Scan(&entryType); err != nil {
+		t.Fatalf("read entry type: %v", err)
+	}
+	if accountKind != "customer" || entryType != "customer_transfer" {
+		t.Fatalf("backfill account kind=%q entry type=%q", accountKind, entryType)
+	}
+	var accounts int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM accounts`).Scan(&accounts); err != nil {
+		t.Fatalf("populated rows lost during upgrade: %v", err)
+	}
+	if accounts != 2 {
+		t.Fatalf("upgrade retained %d accounts, want 2", accounts)
+	}
+}
+
+func TestMigration003DownRestoresOriginalBalanceConstraint(t *testing.T) {
+	pool := newTestPool(t, true)
+	downSQL, err := os.ReadFile("../db/migrations/000003_typed_ledger.down.sql")
+	if err != nil {
+		t.Fatalf("read down migration: %v", err)
+	}
+	if _, err := pool.Exec(context.Background(), string(downSQL)); err != nil {
+		t.Fatalf("run safe down migration: %v", err)
+	}
+	if _, err := pool.Exec(context.Background(), `INSERT INTO accounts (user_id, balance) VALUES ('negative-after-down', -1)`); err == nil {
+		t.Fatal("down migration did not restore the nonnegative balance constraint")
+	}
+	var accountKindColumn, entryTypeColumn bool
+	if err := pool.QueryRow(context.Background(), `
+		SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'accounts' AND column_name = 'kind'),
+		       EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'ledger_entries' AND column_name = 'entry_type')`).Scan(&accountKindColumn, &entryTypeColumn); err != nil {
+		t.Fatalf("check down-migrated columns: %v", err)
+	}
+	if accountKindColumn || entryTypeColumn {
+		t.Fatalf("down migration left typed columns: account.kind=%v ledger.entry_type=%v", accountKindColumn, entryTypeColumn)
+	}
+}
+
+func TestDatabaseEnforcesKindsSignsAndImmutability(t *testing.T) {
+	pool := newTestPool(t, true)
+	ctx := context.Background()
+	customerA := createAccount(t, pool, "10")
+	customerB := createAccount(t, pool, "0")
+	hotWallet := createSystemAccount(t, pool, "hot_wallet", -1)
+	gasExpense := createSystemAccount(t, pool, "gas_expense", 0)
+
+	if _, err := pool.Exec(ctx, `UPDATE accounts SET balance = -1 WHERE id = $1::uuid`, customerA); err == nil {
+		t.Fatal("raw SQL allowed a negative customer balance")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE accounts SET balance = 1 WHERE id = $1::uuid`, hotWallet); err == nil {
+		t.Fatal("raw SQL allowed a positive hot-wallet balance")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE accounts SET kind = 'hot_wallet' WHERE id = $1::uuid`, customerA); err == nil {
+		t.Fatal("raw SQL allowed changing an account kind")
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO ledger_entries (entry_type, idempotency_key, source_account_id, destination_account_id, amount)
+		VALUES ('customer_transfer', 'bad-kind', $1::uuid, $2::uuid, 1)`, customerA, hotWallet); err == nil {
+		t.Fatal("raw SQL allowed an invalid entry kind mapping")
+	}
+
+	result, err := Transfer(ctx, pool, request("typed-key", customerA, customerB, "1"))
+	if err != nil {
+		t.Fatalf("customer transfer: %v", err)
+	}
+	if result.EntryType != "customer_transfer" {
+		t.Fatalf("entry type=%q, want customer_transfer", result.EntryType)
+	}
+	if _, err := Transfer(ctx, pool, request("system-source", hotWallet, customerA, "1")); !errors.Is(err, ErrNonCustomerAccount) {
+		t.Fatalf("system source error=%v, want ErrNonCustomerAccount", err)
+	}
+	if _, err := Transfer(ctx, pool, request("system-destination", customerA, hotWallet, "1")); !errors.Is(err, ErrNonCustomerAccount) {
+		t.Fatalf("system destination error=%v, want ErrNonCustomerAccount", err)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO ledger_entries (entry_type, idempotency_key, source_account_id, destination_account_id, amount)
+		VALUES ('fee', 'typed-key', $1::uuid, $2::uuid, 0.1)`, gasExpense, hotWallet); err != nil {
+		t.Fatalf("same idempotency key under another entry type: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE ledger_entries SET amount = 2 WHERE id = $1::uuid`, result.ID); err == nil {
+		t.Fatal("raw SQL allowed changing a ledger entry")
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM ledger_entries WHERE id = $1::uuid`, result.ID); err == nil {
+		t.Fatal("raw SQL allowed deleting a ledger entry")
+	}
+	if _, err := pool.Exec(ctx, `TRUNCATE ledger_entries`); err == nil {
+		t.Fatal("raw SQL allowed truncating ledger entries")
 	}
 }
 
@@ -377,6 +499,19 @@ func createAccount(t *testing.T, pool *pgxpool.Pool, balance string) string {
 		"test-user", balance).Scan(&id)
 	if err != nil {
 		t.Fatalf("create account: %v", err)
+	}
+	return id
+}
+
+func createSystemAccount(t *testing.T, pool *pgxpool.Pool, kind string, balance int) string {
+	t.Helper()
+	var id string
+	err := pool.QueryRow(context.Background(), `
+		INSERT INTO accounts (user_id, balance, kind, chain_id, asset)
+		VALUES ($1, $2, $3, 11155111, 'ETH') RETURNING id::text`,
+		"system-"+kind, balance, kind).Scan(&id)
+	if err != nil {
+		t.Fatalf("create %s account: %v", kind, err)
 	}
 	return id
 }

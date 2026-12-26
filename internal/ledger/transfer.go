@@ -19,6 +19,7 @@ var (
 	ErrInvalidAmount       = errors.New("invalid transfer amount")
 	ErrSelfTransfer        = errors.New("source and destination accounts must differ")
 	ErrAccountNotFound     = errors.New("account not found")
+	ErrNonCustomerAccount  = errors.New("transfers require customer accounts")
 	ErrInsufficientFunds   = errors.New("insufficient funds")
 	ErrIdempotencyConflict = errors.New("idempotency key already used with a different payload")
 )
@@ -37,6 +38,7 @@ type TransferRequest struct {
 type TransferResult struct {
 	ID                   string
 	IdempotencyKey       string
+	EntryType            string
 	SourceAccountID      string
 	DestinationAccountID string
 	Amount               string
@@ -89,23 +91,12 @@ func transferAttempt(ctx context.Context, pool *pgxpool.Pool, req TransferReques
 	}
 	defer tx.Rollback(ctx)
 
-	result, replay, err := claimOrReplay(ctx, tx, req)
-	if err != nil {
-		return TransferResult{}, mapAccountError(err)
-	}
-	if replay {
-		if err := tx.Commit(ctx); err != nil {
-			return TransferResult{}, mapAccountError(err)
-		}
-		return result, nil
-	}
-
 	firstID, secondID := req.SourceAccountID, req.DestinationAccountID
 	if secondID < firstID {
 		firstID, secondID = secondID, firstID
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT id::text, balance::text
+		SELECT id::text, balance::text, kind
 		FROM accounts
 		WHERE id IN ($1::uuid, $2::uuid)
 		ORDER BY id
@@ -114,13 +105,15 @@ func transferAttempt(ctx context.Context, pool *pgxpool.Pool, req TransferReques
 		return TransferResult{}, mapAccountError(err)
 	}
 	balances := make(map[string]string, 2)
+	kinds := make(map[string]string, 2)
 	for rows.Next() {
-		var id, balance string
-		if err := rows.Scan(&id, &balance); err != nil {
+		var id, balance, kind string
+		if err := rows.Scan(&id, &balance, &kind); err != nil {
 			rows.Close()
 			return TransferResult{}, err
 		}
 		balances[id] = balance
+		kinds[id] = kind
 	}
 	rowsErr := rows.Err()
 	rows.Close()
@@ -131,6 +124,20 @@ func transferAttempt(ctx context.Context, pool *pgxpool.Pool, req TransferReques
 	_, destinationFound := balances[req.DestinationAccountID]
 	if !sourceFound || !destinationFound {
 		return TransferResult{}, ErrAccountNotFound
+	}
+	if kinds[req.SourceAccountID] != "customer" || kinds[req.DestinationAccountID] != "customer" {
+		return TransferResult{}, ErrNonCustomerAccount
+	}
+
+	result, replay, err := claimOrReplay(ctx, tx, req)
+	if err != nil {
+		return TransferResult{}, mapAccountError(err)
+	}
+	if replay {
+		if err := tx.Commit(ctx); err != nil {
+			return TransferResult{}, mapAccountError(err)
+		}
+		return result, nil
 	}
 	if !decimalAtLeast(sourceBalance, req.Amount) {
 		return TransferResult{}, ErrInsufficientFunds
@@ -150,10 +157,10 @@ func transferAttempt(ctx context.Context, pool *pgxpool.Pool, req TransferReques
 
 func claimOrReplay(ctx context.Context, tx pgx.Tx, req TransferRequest) (TransferResult, bool, error) {
 	result, err := scanResult(tx.QueryRow(ctx, `
-		INSERT INTO ledger_entries (idempotency_key, source_account_id, destination_account_id, amount)
-		VALUES ($1, $2::uuid, $3::uuid, $4::numeric)
-		ON CONFLICT (idempotency_key) DO NOTHING
-		RETURNING id::text, idempotency_key, source_account_id::text,
+		INSERT INTO ledger_entries (entry_type, idempotency_key, source_account_id, destination_account_id, amount)
+		VALUES ('customer_transfer', $1, $2::uuid, $3::uuid, $4::numeric)
+		ON CONFLICT (entry_type, idempotency_key) DO NOTHING
+		RETURNING id::text, idempotency_key, entry_type, source_account_id::text,
 		          destination_account_id::text, amount::text, created_at`,
 		req.IdempotencyKey, req.SourceAccountID, req.DestinationAccountID, req.Amount))
 	if err == nil {
@@ -166,10 +173,11 @@ func claimOrReplay(ctx context.Context, tx pgx.Tx, req TransferRequest) (Transfe
 	// Under READ COMMITTED this statement gets a fresh snapshot after the
 	// conflicting insert has committed.
 	result, err = scanResult(tx.QueryRow(ctx, `
-		SELECT id::text, idempotency_key, source_account_id::text,
+		SELECT id::text, idempotency_key, entry_type, source_account_id::text,
 		       destination_account_id::text, amount::text, created_at
 		FROM ledger_entries
-		WHERE idempotency_key = $1
+		WHERE entry_type = 'customer_transfer'
+		  AND idempotency_key = $1
 		  AND source_account_id = $2::uuid
 		  AND destination_account_id = $3::uuid
 		  AND amount = $4::numeric`,
@@ -185,6 +193,7 @@ func scanResult(row pgx.Row) (TransferResult, error) {
 	err := row.Scan(
 		&result.ID,
 		&result.IdempotencyKey,
+		&result.EntryType,
 		&result.SourceAccountID,
 		&result.DestinationAccountID,
 		&result.Amount,
